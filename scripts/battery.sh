@@ -36,15 +36,15 @@ battery_led() {
 	local value=${1%\%}
 	local red green mode=1
 	[[ "$value" =~ ^[0-9]+$ ]] || return 0
-	# Original meter was 0-10. Multiply by 4 so it is visible without lighting
-	# the whole device. 100% is green 40; a low battery flashes red 32.
-	red=$(((100 - value) / 10 * 4))
+	# One PWM count per 10% band. Full charge is green 10; empty flashes red 10.
+	# That is the dimmest scale that still gives every band a different color.
+	red=$(((100 - value) / 10))
 	if ((value > 30)); then
-		green=$(((10 - (100 - value) / 10) * 4))
+		green=$((10 - (100 - value) / 10))
 	elif ((value > 10)); then
-		green=4
+		green=1
 	else
-		red=32
+		red=10
 		green=0
 		mode=2
 	fi
