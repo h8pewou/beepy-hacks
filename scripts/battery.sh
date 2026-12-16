@@ -1,100 +1,105 @@
 #!/bin/bash
-# CACHEFILE is the place where the script keeps old readings. It is used as a logfile, too.
-# you can move CACHEFILE to /tmp if you don't want to keep a log of your battery
-CACHEFILE=~/battery.log
-# CACHEAGE is the maximum age a battery reading can have, before it is updated.
+# Print a battery percentage and, when the cached reading is stale, log it
+# and color the front LED. Safe to call often: readings are reused for CACHEAGE
+# seconds. The log line keeps a two-field timestamp so field 3 stays the
+# percentage, which is what battery_tail.sh and GNU screen display.
+
+CACHEFILE="${BEEPY_BATTERY_LOG:-$HOME/battery.log}"
 CACHEAGE=60
-# RAWMAX the maximum expected value for the raw battery value, this will be considered 100%
+# Raw ADC endpoints. RAWMAX is treated as 100%, RAWMIN as 0%.
 RAWMAX=2450
-# RAWMIN the minimum expected value for the raw battery value, this will be considered 0%
 RAWMIN=1930
+RAWSPAN=$((RAWMAX - RAWMIN))
+SYSPATH=/sys/firmware/beepy
 
-#  
-RAWSPAN=$((RAWMAX-RAWMIN))
-
-syspath="/sys/firmware/beepy/"
-led="led"
-led_red="led_red"
-led_green="led_green"
-led_blue="led_blue"
-
-led_control () {
-  echo $1 > $syspath$led
-  if [[ $# -gt 1 ]]; then
-    echo $2 > $syspath$led_red
-    echo $3 > $syspath$led_green
-    echo $4 > $syspath$led_blue
-  fi
+beepy_write() {
+	local path="$SYSPATH/$1"
+	if [[ -w "$path" ]]; then
+		printf '%s\n' "$2" >"$path"
+	else
+		printf '%s\n' "$2" | sudo tee "$path" >/dev/null
+	fi
 }
 
-battery_led () {
-  if [ "$UID" -eq 0 -o "$EUID" -eq 0 ]; then
-    input=$1
-    value=${input::-1}
-    red=$(((100-$value)/10))
-    if [ $value -gt 30 ]; then
-      green=$((10-((100-$value)/10)))
-    elif [ $value -gt 10 ]; then
-      green=1
-    else
-      green=0
-      red=25
-      led_control 0
-      sleep 1
-    fi
-    led_control 1 $red $green 0
-  fi
+# Colors are written before the mode register so the new color is what the
+# firmware applies. Channels are 0-255, and anything near the top is glaring
+# on the front LED, so the indicator stays in a dim range.
+led_control() {
+	local mode=$1 red=${2:-0} green=${3:-0} blue=${4:-0}
+	beepy_write led_red "$red"
+	beepy_write led_green "$green"
+	beepy_write led_blue "$blue"
+	beepy_write led "$mode"
 }
 
+battery_led() {
+	local value=${1%\%}
+	local red green mode=1
+	[[ "$value" =~ ^[0-9]+$ ]] || return 0
+	# Original meter was 0-10. Multiply by 4 so it is visible without lighting
+	# the whole device. 100% is green 40; a low battery flashes red 32.
+	red=$(((100 - value) / 10 * 4))
+	if ((value > 30)); then
+		green=$(((10 - (100 - value) / 10) * 4))
+	elif ((value > 10)); then
+		green=4
+	else
+		red=32
+		green=0
+		mode=2
+	fi
+	led_control "$mode" "$red" "$green" 0
+}
 
-# if the age of the cache + the allowed age is still greater than now, the cache is still valid
-# (fails if file does not exists so it's created.)
-if [ $(( $( stat --format=%Y $CACHEFILE ) + $CACHEAGE )) -gt $( date +%s ) ] ;
-then
-#    tail -1 $CACHEFILE | awk '$1'
-    OUT=($(tail -1 $CACHEFILE))
-    echo ${OUT[2]}
-    battery_led ${OUT[2]}
-    exit 0
+read_cached_percent() {
+	local line
+	line=$(tail -1 "$CACHEFILE") || return 1
+	# Timestamp is "HH:MM DD.MM", so the percentage is the third field.
+	awk '{print $3}' <<<"$line"
+}
+
+cache_is_fresh() {
+	local modified now
+	[[ -f "$CACHEFILE" ]] || return 1
+	modified=$(stat --format=%Y "$CACHEFILE" 2>/dev/null) || return 1
+	now=$(date +%s)
+	((modified + CACHEAGE > now))
+}
+
+if cache_is_fresh; then
+	percent=$(read_cached_percent) || exit 1
+	printf '%s\n' "$percent"
+	battery_led "$percent"
+	exit 0
 fi
-# If the script is still running, the cache must have been invalid
-# so append a new line with current data to the cache
-(
-        TIME=$(date +'%H:%M %d.%m')
-        # Get values from system 
-	PERCENT=$(sudo cat /sys/firmware/beepy/battery_percent )
-	VOLTAGE=$(sudo cat /sys/firmware/beepy/battery_volts )
-        RAWARRAY=()
-        # Read multiple values from raw so we can discard the first and average the rest 
-        # Iterate over the array and calc the average in RAW
-        RAWFIRST=$(sudo cat /sys/firmware/beepy/battery_raw )
-        for i in {1..5}; 
-        do 
-          RAW=$(sudo cat /sys/firmware/beepy/battery_raw ) 
-          RAWARRAY+=($RAW)
-        done
-        for RAW in ${RAWARRAY[@]}; do
-          RAWSUM=$((RAWSUM+RAW))
-        done
-        RAWLEN=${#RAWARRAY[@]}
-        RAW=$((RAWSUM/RAWLEN))
 
-        # Calculate our own percentage
-        RAWCALC=$((RAW-RAWMIN))
-        PERCENTCALC=$((RAWCALC*100/RAWSPAN))
-        # correct for 0 <= PERCENTCALC <=100
-        if (( PERCENTCALC > 100 )); then
-          PERCENTCALC=100
-        fi
-        if (( PERCENTCALC < 0 )); then
-          PERCENTCALC=0
-        fi
-        
-	echo $TIME' '$PERCENTCALC'% '$PERCENT'% '$VOLTAGE'v '$RAWCALC' '$RAW' '$RAWFIRST' '${RAWARRAY[*]}
-) >> $CACHEFILE
+percent_fw=$(cat "$SYSPATH/battery_percent")
+voltage=$(cat "$SYSPATH/battery_volts")
+# Discard one sample, then average the next five.
+cat "$SYSPATH/battery_raw" >/dev/null
+raw_sum=0
+raw_values=()
+for _ in 1 2 3 4 5; do
+	raw=$(cat "$SYSPATH/battery_raw")
+	raw_values+=("$raw")
+	raw_sum=$((raw_sum + raw))
+done
+raw=$((raw_sum / ${#raw_values[@]}))
+percent_calc=$(((raw - RAWMIN) * 100 / RAWSPAN))
+if ((percent_calc > 100)); then
+	percent_calc=100
+elif ((percent_calc < 0)); then
+	percent_calc=0
+fi
 
-# tail -1 $CACHEFILE | awk '$1'
+printf '%s %s%% %s%% %sv %s %s %s\n' \
+	"$(date +'%H:%M %d.%m')" \
+	"$percent_calc" \
+	"$percent_fw" \
+	"$voltage" \
+	"$((raw - RAWMIN))" \
+	"$raw" \
+	"${raw_values[*]}" >>"$CACHEFILE"
 
-OUT=($(tail -1 $CACHEFILE))
-echo ${OUT[2]}
-battery_led ${OUT[2]}
+printf '%s%%\n' "$percent_calc"
+battery_led "${percent_calc}%"
