@@ -1,15 +1,19 @@
-#Example .screenrc file
+# Beepy console session.
+# Copy this file to ~/.screenrc and copy battery_tail.sh next to battery.sh
+# somewhere on the path named below. The shell window is the one left selected.
 
-autodetach on 
-startup_message off 
+autodetach on
+startup_message off
+defscrollback 500
 
-backtick 1 1 5 $HOME/bin/battery_tail.sh
+# battery.sh caches for 60 seconds, so the status line refreshes once a minute.
+# screen runs the backtick command directly, so a shell has to expand $HOME.
+backtick 1 60 60 /bin/bash -c "exec $HOME/bin/battery_tail.sh"
 
-# Display the status line at the bottom
 hardstatus on
 hardstatus alwayslastline
-hardstatus string "%{.kW}%-w%{.bW}%t [%n]%{-}%+w %=%{..G} bat: %1` %{..B} %{= w}%c:%s"
+hardstatus string "%-w%t [%n]%+w %=bat: %1`  %c"
 
-screen -t "clk" tty-clock -SBr
-screen -t "wtr" $HOME/bin/weather.sh
-screen -t "sh" bash
+screen -t clk tty-clock -s -c -b
+screen -t sh bash
+select sh

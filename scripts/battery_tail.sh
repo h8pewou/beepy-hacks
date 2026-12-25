@@ -1,6 +1,6 @@
 #!/bin/bash
+# One-line battery percentage for the GNU screen status line.
+# battery.sh caches readings, so calling this every minute is cheap.
 
-# This script gets battery percentages from /var/log/battery.log. You may want to run battery.sh regularly from to refresh the log file.
-
-OUT=($(tail -1 /var/log/battery.log))
-echo ${OUT[2]}
+dir=$(dirname "$(readlink -f "$0")")
+exec "$dir/battery.sh"
